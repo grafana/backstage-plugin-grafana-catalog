@@ -655,6 +655,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
                 name: err.name,
                 message: err.message,
                 stack: err.stack,
+                code: err.code,
                 ...(err instanceof Error ? {} : { details: err }),
               },
               entity: {
@@ -863,24 +864,10 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           return this.createObject(entity);
         }
 
-        this.logger.error(
-          `GrafanaServiceModelProcessor.createOrUpdateModel error getting model`,
-          {
-            error: {
-              name: err.name,
-              message: err.message,
-              stack: err.stack,
-              code: err.code,
-            },
-            entity: {
-              kind: entity.kind,
-              metadata: {
-                name: entity.metadata.name,
-                namespace: entity.metadata.namespace,
-              },
-            },
-          },
-        );
+        // Not logged here: the only caller, postProcessEntity, logs the failure
+        // with the entity it belongs to. Logging here as well reported every
+        // failed read twice, and a failed create that was not already handled
+        // under the wrong label.
         throw err;
       })
       .finally(() => {

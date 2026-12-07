@@ -1272,18 +1272,13 @@ describe('rate limited requests', () => {
     // The read said nothing about whether the object exists
     client.getNamespacedCustomObject.mockRejectedValue(limited('1'));
 
-    // The failed read is logged and rethrown; postProcessEntity catches it
+    // The failed read is rethrown and logged once, by postProcessEntity
     await expect(processor.createOrUpdateModel(entity)).rejects.toMatchObject({
       code: 429,
     });
 
     expect(client.createNamespacedCustomObject).not.toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.stringContaining('error getting model'),
-      expect.objectContaining({
-        error: expect.objectContaining({ code: 429 }),
-      }),
-    );
+    expect(logger.error).not.toHaveBeenCalled();
   });
 
   it('counts every refused attempt as an API request with code 429', async () => {
@@ -1362,6 +1357,31 @@ describe('rate limited requests', () => {
     );
 
     expect(set).not.toHaveBeenCalled();
+  });
+
+  it('logs a failed read once, with the entity and the status code', async () => {
+    client.getNamespacedCustomObject.mockRejectedValue(status(500));
+
+    await processor.postProcessEntity!(
+      entity,
+      {} as LocationSpec,
+      jest.fn() as CatalogProcessorEmit,
+      {
+        get: jest.fn().mockResolvedValue(undefined),
+        set: jest.fn().mockResolvedValue(undefined),
+      } as unknown as CatalogProcessorCache,
+    );
+
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('postProcessEntity error'),
+      expect.objectContaining({
+        error: expect.objectContaining({ code: 500 }),
+        entity: expect.objectContaining({
+          metadata: expect.objectContaining({ name: 'my-service' }),
+        }),
+      }),
+    );
   });
 });
 
