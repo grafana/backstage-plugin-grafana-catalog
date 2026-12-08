@@ -50,6 +50,15 @@ const API_GROUP = 'servicemodel.ext.grafana.com';
 // entity per catalog cycle, which in a large catalog is millions of errors.
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3_600_000;
+// Upper bound on entities remembered as failing, so the map cannot grow without
+// limit as entities come and go. Past it the map is cleared, which at worst
+// logs one failure per entity at error again.
+const MAX_REPORTED_FAILURES = 10_000;
+
+const entityKey = (entity: Entity): string =>
+  `${entity.kind}:${entity.metadata.namespace ?? 'default'}/${
+    entity.metadata.name
+  }`;
 
 // The same backoff has to cover a connection that fails after it came up. This many
 // connection-level request failures in a row, with no successful request between
@@ -197,6 +206,13 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
   private readonly semaphore: Semaphore;
   // Entity names already reported as unusable, so each is only logged once
   private readonly warnedAboutNames = new Set<string>();
+  // The last failure logged at error for each entity, so the same failure for
+  // an entity that has not changed is logged at error only once, not on every
+  // processing cycle. Kept in memory only, and dropped when the entity uploads.
+  private readonly reportedFailures = new Map<
+    string,
+    { entity: Entity; signature: string }
+  >();
   // When a slow queue was last logged, to keep that log to one line per interval
   // (the clock is the process's own, which starts near zero, so not 0 here)
   private lastSlowQueueWarning: number = -Infinity;
@@ -646,31 +662,62 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           uploaded = await this.createOrUpdateModel(entity);
         } catch (err: any) {
           this.metrics.recordFailed(entity.kind, errorCode(err));
-          this.logger.error(
-            `GrafanaServiceModelProcessor.postProcessEntity error: ${
-              err.message || 'Unknown error'
-            }`,
-            {
-              error: {
-                name: err.name,
-                message: err.message,
-                stack: err.stack,
-                code: err.code,
-                ...(err instanceof Error ? {} : { details: err }),
-              },
-              entity: {
-                kind: entity.kind,
-                metadata: {
-                  name: entity.metadata.name,
-                  namespace: entity.metadata.namespace,
-                },
+          // The same failure for an entity that has not changed is a repeat.
+          // It is still counted above, but logged below error so that an error
+          // tracker sees it once rather than every processing cycle.
+          const failureKey = entityKey(entity);
+          const signature = `${errorCode(err) ?? ''}|${err?.message ?? ''}`;
+          const previous = this.reportedFailures.get(failureKey);
+          const repeated =
+            previous !== undefined &&
+            previous.signature === signature &&
+            _.isEqual(previous.entity, entity);
+          if (!repeated) {
+            if (
+              this.reportedFailures.size >= MAX_REPORTED_FAILURES &&
+              !this.reportedFailures.has(failureKey)
+            ) {
+              this.reportedFailures.clear();
+            }
+            this.reportedFailures.set(failureKey, {
+              entity: _.cloneDeep(entity),
+              signature,
+            });
+          }
+          const failure = {
+            error: {
+              name: err.name,
+              message: err.message,
+              // Left out of repeats, which add no new information
+              stack: repeated ? undefined : err.stack,
+              code: err.code,
+              ...(err instanceof Error ? {} : { details: err }),
+            },
+            entity: {
+              kind: entity.kind,
+              metadata: {
+                name: entity.metadata.name,
+                namespace: entity.metadata.namespace,
               },
             },
-          );
+          };
+          const message = `GrafanaServiceModelProcessor.postProcessEntity error: ${
+            err.message || 'Unknown error'
+          }`;
+          if (repeated) {
+            this.logger.warn(
+              `${message} (repeated, entity unchanged)`,
+              failure,
+            );
+          } else {
+            this.logger.error(message, failure);
+          }
           // Eat the error, we don't want to stop the catalog from processing.
         }
 
         if (uploaded) {
+          // It works now, so a later failure is a new one and is logged at error
+          this.reportedFailures.delete(entityKey(entity));
           try {
             await cache.set(CACHE_KEY, entity);
           } catch (err: any) {

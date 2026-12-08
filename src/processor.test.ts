@@ -1383,6 +1383,134 @@ describe('rate limited requests', () => {
       }),
     );
   });
+
+  describe('repeated failures', () => {
+    const cache = () =>
+      ({
+        get: jest.fn().mockResolvedValue(undefined),
+        set: jest.fn().mockResolvedValue(undefined),
+      } as unknown as CatalogProcessorCache);
+    const run = (e: Entity) =>
+      processor.postProcessEntity!(
+        e,
+        {} as LocationSpec,
+        jest.fn() as CatalogProcessorEmit,
+        cache(),
+      );
+
+    it('logs the same failure for an unchanged entity at error once, then at warn', async () => {
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+
+      await run(entity);
+      await run(entity);
+      await run(entity);
+
+      expect(logger.error).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledTimes(2);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('repeated, entity unchanged'),
+        expect.objectContaining({
+          error: expect.objectContaining({ code: 422 }),
+        }),
+      );
+    });
+
+    it('still tries the entity and counts the failure every cycle', async () => {
+      const failed = jest.spyOn((processor as any).metrics, 'recordFailed');
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+
+      await run(entity);
+      await run(entity);
+
+      expect(client.getNamespacedCustomObject).toHaveBeenCalledTimes(2);
+      expect(failed).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs at error again when the entity changed', async () => {
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+
+      await run(entity);
+      await run({ ...entity, spec: { type: 'service', lifecycle: 'prod' } });
+
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('logs at error again when the error changed', async () => {
+      client.getNamespacedCustomObject.mockRejectedValueOnce(status(422));
+      await run(entity);
+      client.getNamespacedCustomObject.mockRejectedValueOnce(status(400));
+      await run(entity);
+
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('logs at error again after the entity uploaded in between', async () => {
+      client.getNamespacedCustomObject.mockRejectedValueOnce(status(422));
+      await run(entity);
+      client.getNamespacedCustomObject.mockResolvedValueOnce({ spec: {} });
+      await run(entity);
+      client.getNamespacedCustomObject.mockRejectedValueOnce(status(422));
+      await run(entity);
+
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('keeps the map bounded, logging at error again once it is cleared', async () => {
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+      const named = (i: number): Entity => ({
+        ...entity,
+        metadata: { name: `service-${i}` },
+      });
+
+      // MAX_REPORTED_FAILURES (10,000) distinct failing entities fill the map
+      for (let i = 0; i < 10_000; i++) {
+        await run(named(i));
+      }
+      // One more clears it, so the first entity is no longer a known repeat
+      await run(named(10_000));
+      await run(named(0));
+
+      expect(logger.error).toHaveBeenCalledTimes(10_002);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('leaves the stack out of a repeat', async () => {
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+
+      await run(entity);
+      await run(entity);
+
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          error: expect.objectContaining({ stack: expect.any(String) }),
+        }),
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          error: expect.objectContaining({ stack: undefined }),
+        }),
+      );
+    });
+
+    it('tracks entities separately', async () => {
+      client.getNamespacedCustomObject.mockRejectedValue(status(422));
+      const other: Entity = {
+        ...entity,
+        metadata: { name: 'other-service' },
+      };
+
+      await run(entity);
+      await run(other);
+
+      expect(logger.error).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe('caching uploads', () => {
