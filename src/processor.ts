@@ -671,7 +671,11 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
 
         if (uploaded) {
           try {
-            await cache.set(CACHE_KEY, entity);
+            // A snapshot, not the live object. The catalog goes on to mutate the
+            // entity after processing (it sets metadata.uid) and then persists
+            // the cache state, so a reference would store a copy that never
+            // equals the entity we see on the next cycle.
+            await cache.set(CACHE_KEY, structuredClone(entity));
           } catch (err: any) {
             this.logger.warn(
               `GrafanaServiceModelProcessor: Uploaded ${CACHE_KEY} but could not write the cache, so it will be uploaded again next cycle: ${
