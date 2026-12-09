@@ -1527,6 +1527,32 @@ describe('caching uploads', () => {
     );
   });
 
+  it('skips the next cycle even if the catalog mutates the entity after processing', async () => {
+    upload.mockResolvedValue(true);
+
+    // The catalog sets metadata.uid on the processed entity before it
+    // persists the cache state. `entity` is a shared fixture, so mutate a copy.
+    const processed = structuredClone(entity);
+    await processor.postProcessEntity!(
+      processed,
+      {} as LocationSpec,
+      jest.fn() as CatalogProcessorEmit,
+      cache,
+    );
+    processed.metadata.uid = 'abc-123';
+
+    // The next cycle starts from a fresh, unprocessed copy without the uid.
+    const next = structuredClone(entity);
+    await processor.postProcessEntity!(
+      next,
+      {} as LocationSpec,
+      jest.fn() as CatalogProcessorEmit,
+      cache,
+    );
+
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
   it('survives a cache write failure after a successful upload', async () => {
     upload.mockResolvedValue(true);
     cache.set = jest.fn().mockRejectedValue(new Error('cache write failed'));
