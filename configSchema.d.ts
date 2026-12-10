@@ -48,5 +48,26 @@ export interface Config {
      * and a large catalog. Must be a positive integer. Defaults to 10.
      */
     max_concurrent_requests?: number;
+
+    /**
+     * @visibility backend
+     *
+     * @description Extra identifiers added to `spec.identifiers` of every
+     * entity sent to Grafana. Grafana matches alerts, SLOs and other signals to
+     * a service by `service_name`, or by any of its identifiers, so use this
+     * when your signals carry a different label. `value` is a template:
+     * `{{entityRef}}`, `{{kind}}`, `{{namespace}}`, `{{name}}`,
+     * `{{annotation:<key>}}` or `{{label:<key>}}`. Written `{{...}}` because
+     * Backstage expands `${...}` in config as environment variables. An
+     * identifier that resolves to an empty value is left out for that entity.
+     *  e.g.
+     *   additional_identifiers:
+     *     - key: entity_ref
+     *       value: '{{entityRef}}'
+     */
+    additional_identifiers?: Array<{
+      key: string;
+      value: string;
+    }>;
   };
 }

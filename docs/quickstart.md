@@ -42,6 +42,12 @@ grafanaCloudCatalogInfo:
   # Optional: the most ServiceModel API requests kept in flight at once (default 10).
   # Lower it if the API rate limits you, raise it if you have headroom and a large catalog.
   # max_concurrent_requests: 10
+  # Optional: extra identifiers added to every entity's `spec.identifiers`, which Grafana uses
+  # to match signals (alerts, SLOs...) to a service by labels other than `service_name`. Placeholders are written {{...}} because
+  # Backstage expands ${...} in config as environment variables. See "Matching signals to services".
+  # additional_identifiers:
+  #   - key: entity_ref
+  #     value: '{{entityRef}}'
 
 # Setup a Catalog in the local directory
 catalog:
@@ -98,3 +104,27 @@ $ yarn dev
 $ LOG_LEVEL=debug yarn dev
 
 ```
+
+## Matching signals to services
+
+By default Grafana matches signals such as SLOs and incidents to a service by the `service_name` label, using the entity's `metadata.name`. A service can also carry `spec.identifiers`, a list of `key`/`value` pairs that Grafana uses to match on other labels. If your signals carry a different label, set `additional_identifiers`: each entry adds a `key`/`value` pair to the `spec.identifiers` of every entity sent to Grafana.
+
+```yaml
+grafanaCloudCatalogInfo:
+  additional_identifiers:
+    - key: entity_ref # the label on your alerts and SLOs
+      value: '{{entityRef}}' # component:default/my-service
+```
+
+`value` is a template. These placeholders are available:
+
+| Placeholder            | Value                                                     |
+| ---------------------- | --------------------------------------------------------- |
+| `{{entityRef}}`        | The entity reference, e.g. `component:default/my-service` |
+| `{{kind}}`             | The lower-cased kind, e.g. `component`                    |
+| `{{namespace}}`        | The lower-cased namespace, `default` when unset           |
+| `{{name}}`             | `metadata.name`                                           |
+| `{{annotation:<key>}}` | The value of an annotation                                |
+| `{{label:<key>}}`      | The value of a label                                      |
+
+Literal text can be mixed in, e.g. `svc-{{name}}`. An identifier whose template has a placeholder that resolves to nothing, such as an annotation the entity does not have, is left out for that entity. Identifiers an entity already declares in `spec.identifiers` are kept, and duplicates are dropped. Adding or changing this setting updates the entities already in Grafana on their next processing cycle. Removing it does not by itself clear identifiers already in Grafana: they are cleared when the entity next changes.
