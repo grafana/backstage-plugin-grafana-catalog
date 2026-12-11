@@ -36,6 +36,12 @@ import { K8sClient, loadK8sClient } from './k8sClient';
 import { anyOfMultipleFilters, entityMatch } from './entityFilter';
 import { Semaphore } from './semaphore';
 import {
+  AdditionalIdentifier,
+  identifiersFingerprint,
+  readAdditionalIdentifiers,
+  resolveIdentifiers,
+} from './identifiers';
+import {
   GrafanaServiceModelMetrics,
   errorCode,
   type ApiOperation,
@@ -195,6 +201,12 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
   // Caps how many ServiceModel API requests are in flight at once
   // Caps in-flight ServiceModel requests; sized from config in the constructor
   private readonly semaphore: Semaphore;
+  // Extra spec.identifiers attached to every uploaded entity, from config
+  private readonly additionalIdentifiers: AdditionalIdentifier[];
+  // Fingerprint of the configured identifiers, stored with the cached entity
+  // so changing them re-checks entities the cache holds as unchanged. Empty
+  // when none are configured, which leaves the cache as it was.
+  private readonly identifiersCacheTag: string;
   // Entity names already reported as unusable, so each is only logged once
   private readonly warnedAboutNames = new Set<string>();
   // When a slow queue was last logged, to keep that log to one line per interval
@@ -227,6 +239,10 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
     this.logger = logger;
     this.config = config;
     this.semaphore = new Semaphore(readMaxConcurrentRequests(config));
+    this.additionalIdentifiers = readAdditionalIdentifiers(config);
+    this.identifiersCacheTag = identifiersFingerprint(
+      this.additionalIdentifiers,
+    );
     // Sampled at collection time, so it reflects live state rather than the
     // state at the last connection attempt. Undefined while disabled, so a
     // disabled processor does not look like an outage.
@@ -607,14 +623,31 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           `GrafanaServiceModelProcessor.postProcessEntity entity '${entity.kind}' with name '${entity.metadata.name}`,
         );
 
-        const CACHE_KEY = stringifyEntityRef(entity);
+        // With identifiers configured the cache holds the entity together with a
+        // fingerprint of that config, under its own key, so any change to the
+        // config (including changing it back) re-checks the entity. Without
+        // them the key and the stored value are what they always were.
+        const withIdentifiers = this.identifiersCacheTag !== '';
+        const CACHE_KEY = withIdentifiers
+          ? `${stringifyEntityRef(entity)}|identifiers`
+          : stringifyEntityRef(entity);
 
         // An unhandled rejection here would leave this promise pending forever,
         // stalling the entity rather than failing it. An unreadable cache is
         // treated as a miss, which re-uploads; that is idempotent.
         let cachedEntity: Entity | undefined;
         try {
-          cachedEntity = await cache.get<Entity>(CACHE_KEY);
+          if (withIdentifiers) {
+            const cachedValue = await cache.get<{
+              entity: Entity;
+              identifiers: string;
+            }>(CACHE_KEY);
+            if (cachedValue?.identifiers === this.identifiersCacheTag) {
+              cachedEntity = cachedValue.entity;
+            }
+          } else {
+            cachedEntity = await cache.get<Entity>(CACHE_KEY);
+          }
         } catch (err: any) {
           this.logger.warn(
             `GrafanaServiceModelProcessor: Could not read the cache for ${CACHE_KEY}, treating it as a miss: ${
@@ -671,7 +704,12 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
 
         if (uploaded) {
           try {
-            await cache.set(CACHE_KEY, entity);
+            await cache.set(
+              CACHE_KEY,
+              withIdentifiers
+                ? { entity, identifiers: this.identifiersCacheTag }
+                : entity,
+            );
           } catch (err: any) {
             this.logger.warn(
               `GrafanaServiceModelProcessor: Uploaded ${CACHE_KEY} but could not write the cache, so it will be uploaded again next cycle: ${
@@ -793,6 +831,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       entity,
       this.k8sNamespace,
       this.serviceModelVersion,
+      this.additionalIdentifiers,
     );
 
     return this.getModel(entity)
@@ -814,6 +853,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           entity,
           this.k8sNamespace,
           this.serviceModelVersion,
+          this.additionalIdentifiers,
         );
 
         if (!_.isEqual(entityModel.spec, storedModel.spec)) {
@@ -1019,6 +1059,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       entity,
       this.k8sNamespace,
       this.serviceModelVersion,
+      this.additionalIdentifiers,
     );
     if (!this.client) {
       throw new Error('Kubernetes client not initialized');
@@ -1139,10 +1180,13 @@ function cleanEntityRef(ref: string): string {
 // Basically copy the Entity metadata to the spec slot then
 // add some labels for the one-to-one relations we know about
 // Then just copy the spec to the spec slot, and see what sticks
+// Any configured additional identifiers are resolved for the entity and added
+// to spec.identifiers, after those the entity already declares.
 export function entityToServiceModel(
   entity: Entity,
   namespace: string,
   serviceModelVersion: string,
+  additionalIdentifiers: AdditionalIdentifier[] = [],
 ): KubernetesObjectWithSpec {
   const labels: Record<string, string> = {};
 
@@ -1203,6 +1247,17 @@ export function entityToServiceModel(
   // copy all fields from entity.spec to serviceModel.spec
   // Kubernetes will drop any fields that are not in the CRD spec
   Object.assign(serviceModel.spec, entity.spec);
+
+  const extra = resolveIdentifiers(entity, additionalIdentifiers);
+  if (extra.length > 0) {
+    const declared: unknown[] = Array.isArray(serviceModel.spec.identifiers)
+      ? serviceModel.spec.identifiers
+      : [];
+    serviceModel.spec.identifiers = _.uniqWith(
+      [...declared, ...extra],
+      _.isEqual,
+    );
+  }
 
   return serviceModel;
 }
