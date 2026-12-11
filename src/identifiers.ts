@@ -116,7 +116,7 @@ function resolvePlaceholder(entity: Entity, placeholder: string): string {
 
 /**
  * resolveIdentifiers turns the configured templates into identifiers for one
- * entity. A template with a placeholder that resolves to nothing, such as an
+ * entity. Only Components get any: no other kind has spec.identifiers. A template with a placeholder that resolves to nothing, such as an
  * annotation the entity does not have, is left out rather than sent partly
  * filled in.
  * @param entity - The entity to resolve against
@@ -128,6 +128,10 @@ export function resolveIdentifiers(
   templates: AdditionalIdentifier[],
 ): ServiceModelIdentifier[] {
   const resolved: ServiceModelIdentifier[] = [];
+  // Component is the only ServiceModel kind that has spec.identifiers
+  if (entity.kind !== 'Component') {
+    return resolved;
+  }
   for (const template of templates) {
     let missing = false;
     const value = template.value

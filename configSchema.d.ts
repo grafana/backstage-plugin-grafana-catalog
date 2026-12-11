@@ -53,7 +53,7 @@ export interface Config {
      * @visibility backend
      *
      * @description Extra identifiers added to `spec.identifiers` of every
-     * entity sent to Grafana. Grafana matches alerts, SLOs and other signals to
+     * Component sent to Grafana (no other kind has `spec.identifiers`). Grafana matches alerts, SLOs and other signals to
      * a service by `service_name`, or by any of its identifiers, so use this
      * when your signals carry a different label. `value` is a template:
      * `{{entityRef}}`, `{{kind}}`, `{{namespace}}`, `{{name}}`,

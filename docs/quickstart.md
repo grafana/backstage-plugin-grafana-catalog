@@ -42,7 +42,7 @@ grafanaCloudCatalogInfo:
   # Optional: the most ServiceModel API requests kept in flight at once (default 10).
   # Lower it if the API rate limits you, raise it if you have headroom and a large catalog.
   # max_concurrent_requests: 10
-  # Optional: extra identifiers added to every entity's `spec.identifiers`, which Grafana uses
+  # Optional: extra identifiers added to every Component's `spec.identifiers`, which Grafana uses
   # to match signals (alerts, SLOs...) to a service by labels other than `service_name`. Placeholders are written {{...}} because
   # Backstage expands ${...} in config as environment variables. See "Matching signals to services".
   # additional_identifiers:
@@ -107,7 +107,7 @@ $ LOG_LEVEL=debug yarn dev
 
 ## Matching signals to services
 
-By default Grafana matches signals such as SLOs and incidents to a service by the `service_name` label, using the entity's `metadata.name`. A service can also carry `spec.identifiers`, a list of `key`/`value` pairs that Grafana uses to match on other labels. If your signals carry a different label, set `additional_identifiers`: each entry adds a `key`/`value` pair to the `spec.identifiers` of every entity sent to Grafana.
+By default Grafana matches signals such as SLOs and incidents to a service by the `service_name` label, using the entity's `metadata.name`. A service can also carry `spec.identifiers`, a list of `key`/`value` pairs that Grafana uses to match on other labels. If your signals carry a different label, set `additional_identifiers`: each entry adds a `key`/`value` pair to the `spec.identifiers` of every Component sent to Grafana. Other kinds are unchanged, because Component is the only kind with `spec.identifiers`.
 
 ```yaml
 grafanaCloudCatalogInfo:

@@ -174,6 +174,23 @@ describe('resolveIdentifiers', () => {
     ).toEqual([{ key: 'id', value: 'svc-my-service-prod' }]);
   });
 
+  it('adds nothing to kinds other than Component', () => {
+    for (const kind of [
+      'Group',
+      'System',
+      'User',
+      'Resource',
+      'API',
+      'Domain',
+    ]) {
+      expect(
+        resolveIdentifiers({ ...entity, kind }, [
+          { key: 'entity_ref', value: '{{entityRef}}' },
+        ]),
+      ).toEqual([]);
+    }
+  });
+
   it('leaves out an identifier whose template is only partly filled in', () => {
     expect(
       resolveIdentifiers(entity, [
@@ -239,6 +256,14 @@ describe('entityToServiceModel with additional identifiers', () => {
       { key: 'entity_ref', value: 'component:default/my-service' },
       { key: 'team', value: 'team-a' },
     ]);
+  });
+
+  it('leaves a non-Component entity without identifiers', () => {
+    const group: Entity = { ...entity, kind: 'Group', spec: { type: 'team' } };
+    const model = entityToServiceModel(group, 'stacks-1', 'v1alpha1', [
+      { key: 'entity_ref', value: '{{entityRef}}' },
+    ]);
+    expect(model.spec).not.toHaveProperty('identifiers');
   });
 
   it('does not change the entity it was given', () => {
