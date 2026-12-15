@@ -36,6 +36,12 @@ import { K8sClient, loadK8sClient } from './k8sClient';
 import { anyOfMultipleFilters, entityMatch } from './entityFilter';
 import { Semaphore } from './semaphore';
 import {
+  AdditionalIdentifier,
+  identifiersFingerprint,
+  readAdditionalIdentifiers,
+  resolveIdentifiers,
+} from './identifiers';
+import {
   GrafanaServiceModelMetrics,
   errorCode,
   type ApiOperation,
@@ -50,6 +56,15 @@ const API_GROUP = 'servicemodel.ext.grafana.com';
 // entity per catalog cycle, which in a large catalog is millions of errors.
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3_600_000;
+// Upper bound on entities remembered as failing, so the map cannot grow without
+// limit as entities come and go. Past it the map is cleared, which at worst
+// logs one failure per entity at error again.
+const MAX_REPORTED_FAILURES = 10_000;
+
+const entityKey = (entity: Entity): string =>
+  `${entity.kind}:${entity.metadata.namespace ?? 'default'}/${
+    entity.metadata.name
+  }`;
 
 // The same backoff has to cover a connection that fails after it came up. This many
 // connection-level request failures in a row, with no successful request between
@@ -195,8 +210,21 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
   // Caps how many ServiceModel API requests are in flight at once
   // Caps in-flight ServiceModel requests; sized from config in the constructor
   private readonly semaphore: Semaphore;
+  // Extra spec.identifiers attached to every uploaded entity, from config
+  private readonly additionalIdentifiers: AdditionalIdentifier[];
+  // Fingerprint of the configured identifiers, stored with the cached entity
+  // so changing them re-checks entities the cache holds as unchanged. Empty
+  // when none are configured, which leaves the cache as it was.
+  private readonly identifiersCacheTag: string;
   // Entity names already reported as unusable, so each is only logged once
   private readonly warnedAboutNames = new Set<string>();
+  // The last failure logged at error for each entity, so the same failure for
+  // an entity that has not changed is logged at error only once, not on every
+  // processing cycle. Kept in memory only, and dropped when the entity uploads.
+  private readonly reportedFailures = new Map<
+    string,
+    { entity: Entity; signature: string }
+  >();
   // When a slow queue was last logged, to keep that log to one line per interval
   // (the clock is the process's own, which starts near zero, so not 0 here)
   private lastSlowQueueWarning: number = -Infinity;
@@ -227,6 +255,10 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
     this.logger = logger;
     this.config = config;
     this.semaphore = new Semaphore(readMaxConcurrentRequests(config));
+    this.additionalIdentifiers = readAdditionalIdentifiers(config);
+    this.identifiersCacheTag = identifiersFingerprint(
+      this.additionalIdentifiers,
+    );
     // Sampled at collection time, so it reflects live state rather than the
     // state at the last connection attempt. Undefined while disabled, so a
     // disabled processor does not look like an outage.
@@ -607,14 +639,31 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           `GrafanaServiceModelProcessor.postProcessEntity entity '${entity.kind}' with name '${entity.metadata.name}`,
         );
 
-        const CACHE_KEY = stringifyEntityRef(entity);
+        // With identifiers configured the cache holds the entity together with a
+        // fingerprint of that config, under its own key, so any change to the
+        // config (including changing it back) re-checks the entity. Without
+        // them the key and the stored value are what they always were.
+        const withIdentifiers = this.identifiersCacheTag !== '';
+        const CACHE_KEY = withIdentifiers
+          ? `${stringifyEntityRef(entity)}|identifiers`
+          : stringifyEntityRef(entity);
 
         // An unhandled rejection here would leave this promise pending forever,
         // stalling the entity rather than failing it. An unreadable cache is
         // treated as a miss, which re-uploads; that is idempotent.
         let cachedEntity: Entity | undefined;
         try {
-          cachedEntity = await cache.get<Entity>(CACHE_KEY);
+          if (withIdentifiers) {
+            const cachedValue = await cache.get<{
+              entity: Entity;
+              identifiers: string;
+            }>(CACHE_KEY);
+            if (cachedValue?.identifiers === this.identifiersCacheTag) {
+              cachedEntity = cachedValue.entity;
+            }
+          } else {
+            cachedEntity = await cache.get<Entity>(CACHE_KEY);
+          }
         } catch (err: any) {
           this.logger.warn(
             `GrafanaServiceModelProcessor: Could not read the cache for ${CACHE_KEY}, treating it as a miss: ${
@@ -646,36 +695,74 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           uploaded = await this.createOrUpdateModel(entity);
         } catch (err: any) {
           this.metrics.recordFailed(entity.kind, errorCode(err));
-          this.logger.error(
-            `GrafanaServiceModelProcessor.postProcessEntity error: ${
-              err.message || 'Unknown error'
-            }`,
-            {
-              error: {
-                name: err.name,
-                message: err.message,
-                stack: err.stack,
-                ...(err instanceof Error ? {} : { details: err }),
-              },
-              entity: {
-                kind: entity.kind,
-                metadata: {
-                  name: entity.metadata.name,
-                  namespace: entity.metadata.namespace,
-                },
+          // The same failure for an entity that has not changed is a repeat.
+          // It is still counted above, but logged below error so that an error
+          // tracker sees it once rather than every processing cycle.
+          const failureKey = entityKey(entity);
+          const signature = `${errorCode(err) ?? ''}|${err?.message ?? ''}`;
+          const previous = this.reportedFailures.get(failureKey);
+          const repeated =
+            previous !== undefined &&
+            previous.signature === signature &&
+            _.isEqual(previous.entity, entity);
+          if (!repeated) {
+            if (
+              this.reportedFailures.size >= MAX_REPORTED_FAILURES &&
+              !this.reportedFailures.has(failureKey)
+            ) {
+              this.reportedFailures.clear();
+            }
+            this.reportedFailures.set(failureKey, {
+              entity: _.cloneDeep(entity),
+              signature,
+            });
+          }
+          const failure = {
+            error: {
+              name: err.name,
+              message: err.message,
+              // Left out of repeats, which add no new information
+              stack: repeated ? undefined : err.stack,
+              code: err.code,
+              ...(err instanceof Error ? {} : { details: err }),
+            },
+            entity: {
+              kind: entity.kind,
+              metadata: {
+                name: entity.metadata.name,
+                namespace: entity.metadata.namespace,
               },
             },
-          );
+          };
+          const message = `GrafanaServiceModelProcessor.postProcessEntity error: ${
+            err.message || 'Unknown error'
+          }`;
+          if (repeated) {
+            this.logger.warn(
+              `${message} (repeated, entity unchanged)`,
+              failure,
+            );
+          } else {
+            this.logger.error(message, failure);
+          }
           // Eat the error, we don't want to stop the catalog from processing.
         }
 
         if (uploaded) {
+          // It works now, so a later failure is a new one and is logged at error
+          this.reportedFailures.delete(entityKey(entity));
           try {
             // A snapshot, not the live object. The catalog goes on to mutate the
             // entity after processing (it sets metadata.uid) and then persists
             // the cache state, so a reference would store a copy that never
             // equals the entity we see on the next cycle.
-            await cache.set(CACHE_KEY, structuredClone(entity));
+            const snapshot = structuredClone(entity);
+            await cache.set(
+              CACHE_KEY,
+              withIdentifiers
+                ? { entity: snapshot, identifiers: this.identifiersCacheTag }
+                : snapshot,
+            );
           } catch (err: any) {
             this.logger.warn(
               `GrafanaServiceModelProcessor: Uploaded ${CACHE_KEY} but could not write the cache, so it will be uploaded again next cycle: ${
@@ -797,6 +884,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       entity,
       this.k8sNamespace,
       this.serviceModelVersion,
+      this.additionalIdentifiers,
     );
 
     return this.getModel(entity)
@@ -818,6 +906,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           entity,
           this.k8sNamespace,
           this.serviceModelVersion,
+          this.additionalIdentifiers,
         );
 
         if (!_.isEqual(entityModel.spec, storedModel.spec)) {
@@ -867,24 +956,10 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           return this.createObject(entity);
         }
 
-        this.logger.error(
-          `GrafanaServiceModelProcessor.createOrUpdateModel error getting model`,
-          {
-            error: {
-              name: err.name,
-              message: err.message,
-              stack: err.stack,
-              code: err.code,
-            },
-            entity: {
-              kind: entity.kind,
-              metadata: {
-                name: entity.metadata.name,
-                namespace: entity.metadata.namespace,
-              },
-            },
-          },
-        );
+        // Not logged here: the only caller, postProcessEntity, logs the failure
+        // with the entity it belongs to. Logging here as well reported every
+        // failed read twice, and a failed create that was not already handled
+        // under the wrong label.
         throw err;
       })
       .finally(() => {
@@ -1023,6 +1098,7 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       entity,
       this.k8sNamespace,
       this.serviceModelVersion,
+      this.additionalIdentifiers,
     );
     if (!this.client) {
       throw new Error('Kubernetes client not initialized');
@@ -1143,10 +1219,13 @@ function cleanEntityRef(ref: string): string {
 // Basically copy the Entity metadata to the spec slot then
 // add some labels for the one-to-one relations we know about
 // Then just copy the spec to the spec slot, and see what sticks
+// Any configured additional identifiers are resolved for the entity and added
+// to spec.identifiers, after those the entity already declares.
 export function entityToServiceModel(
   entity: Entity,
   namespace: string,
   serviceModelVersion: string,
+  additionalIdentifiers: AdditionalIdentifier[] = [],
 ): KubernetesObjectWithSpec {
   const labels: Record<string, string> = {};
 
@@ -1207,6 +1286,17 @@ export function entityToServiceModel(
   // copy all fields from entity.spec to serviceModel.spec
   // Kubernetes will drop any fields that are not in the CRD spec
   Object.assign(serviceModel.spec, entity.spec);
+
+  const extra = resolveIdentifiers(entity, additionalIdentifiers);
+  if (extra.length > 0) {
+    const declared: unknown[] = Array.isArray(serviceModel.spec.identifiers)
+      ? serviceModel.spec.identifiers
+      : [];
+    serviceModel.spec.identifiers = _.uniqWith(
+      [...declared, ...extra],
+      _.isEqual,
+    );
+  }
 
   return serviceModel;
 }
