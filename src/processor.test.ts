@@ -2990,6 +2990,30 @@ describe('metrics', () => {
       expect(warnings[0][0]).toContain("spec.system '1e2'");
     });
 
+    it('warns again when an entity is fixed and then breaks the same way', async () => {
+      const processor = await newProcessor();
+      installClient(processor, {});
+      const bad = {
+        ...component,
+        metadata: { name: 'flaps' },
+        spec: { ...component.spec, system: '1e2' },
+      };
+      const good = {
+        ...component,
+        metadata: { name: 'flaps' },
+        spec: { ...component.spec, system: 'payments' },
+      };
+
+      await process(processor, bad);
+      await process(processor, good);
+      await process(processor, bad);
+
+      const warnings = (logger.warn as jest.Mock).mock.calls.filter(([m]) =>
+        String(m).includes("Skipping Component 'flaps'"),
+      );
+      expect(warnings).toHaveLength(2);
+    });
+
     it('labels a request cut off by the request timeout as timeout', async () => {
       const processor = await newProcessor();
       const timedOut = Object.assign(new Error('The operation was aborted.'), {

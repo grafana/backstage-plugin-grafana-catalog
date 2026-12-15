@@ -814,6 +814,8 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       this.metrics.recordSkipped(entity.kind, 'invalid_fields');
       return false;
     }
+    // Valid now, so if it breaks again later that is a new problem to report
+    this.warnedAboutFields.delete(entityKey(entity));
 
     // The slot is held until the whole upload settles, so no more than
     // the configured number of uploads are ever in flight. The duration is

@@ -76,6 +76,19 @@ describe('validateServiceModel', () => {
     ]);
   });
 
+  it('rejects a spec.type label value containing a space', () => {
+    const problems = problemsFor(component({ type: 'Web Service' }));
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('/type');
+  });
+
+  it('rejects a non-string spec.type rather than throwing', () => {
+    const problems = problemsFor(component({ type: 5 }));
+    expect(problems).toEqual([
+      "label 'servicemodel.ext.grafana.com/type' value must be a string, got number: '5'",
+    ]);
+  });
+
   it('reports every problem, not just the first', () => {
     const problems = problemsFor(
       component({ system: '1e2', dependsOn: ['a:b:c'] }),

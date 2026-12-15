@@ -31,7 +31,14 @@ export function validateServiceModel(model: KubernetesObjectWithSpec): string[] 
   const problems: string[] = [];
 
   for (const [key, value] of Object.entries(model.metadata?.labels ?? {})) {
-    if (value.length > MAX_LABEL_VALUE_LENGTH) {
+    // Entity fields such as spec.type are copied into labels without a check
+    if (typeof value !== 'string') {
+      problems.push(
+        `label '${key}' value must be a string, got ${typeof value}: '${String(
+          value,
+        )}'`,
+      );
+    } else if (value.length > MAX_LABEL_VALUE_LENGTH) {
       problems.push(
         `label '${key}' value is ${value.length} characters, the limit is ${MAX_LABEL_VALUE_LENGTH}: '${value}'`,
       );

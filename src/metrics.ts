@@ -14,6 +14,8 @@ import type {
  * - `disconnected`: Grafana was unreachable, so the entity was left for a later cycle
  * - `invalid_name`: the entity name is not a valid Kubernetes object name, so the
  *   ServiceModel API would reject it
+ * - `invalid_fields`: a label value or spec reference in the entity is one the
+ *   ServiceModel API would reject
  */
 export type SkipReason =
   | 'filtered'
