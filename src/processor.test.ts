@@ -1497,6 +1497,96 @@ describe('rate limited requests', () => {
       );
     });
 
+    describe('a failed create or update', () => {
+      const named = expect.objectContaining({
+        entity: expect.objectContaining({
+          kind: 'Component',
+          metadata: expect.objectContaining({ name: 'my-service' }),
+        }),
+      });
+
+      it('logs a rejected create at error once, then repeats at warn', async () => {
+        client.getNamespacedCustomObject.mockRejectedValue(status(404));
+        client.createNamespacedCustomObject.mockRejectedValue(status(422));
+
+        await run(entity);
+        await run(entity);
+        await run(entity);
+
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.stringContaining('createModel error'),
+          named,
+        );
+        expect(logger.warn).toHaveBeenCalledTimes(2);
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining('repeated, entity unchanged'),
+          named,
+        );
+      });
+
+      it('still tries the create and counts the failure every cycle', async () => {
+        const failed = jest.spyOn((processor as any).metrics, 'recordFailed');
+        client.getNamespacedCustomObject.mockRejectedValue(status(404));
+        client.createNamespacedCustomObject.mockRejectedValue(status(422));
+
+        await run(entity);
+        await run(entity);
+
+        expect(client.createNamespacedCustomObject).toHaveBeenCalledTimes(2);
+        expect(failed).toHaveBeenCalledTimes(2);
+      });
+
+      it('logs a create at error again when the entity changed', async () => {
+        client.getNamespacedCustomObject.mockRejectedValue(status(404));
+        client.createNamespacedCustomObject.mockRejectedValue(status(500));
+
+        await run(entity);
+        await run({ ...entity, spec: { type: 'service', lifecycle: 'prod' } });
+
+        expect(logger.error).toHaveBeenCalledTimes(2);
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+
+      it('logs a rejected update at error once, then repeats at warn', async () => {
+        client.getNamespacedCustomObject.mockResolvedValue({ spec: {} });
+        client.replaceNamespacedCustomObject.mockRejectedValue(status(422));
+
+        await run(entity);
+        await run(entity);
+
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.stringContaining('error updating model'),
+          named,
+        );
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not log an update that lost to a conflict', async () => {
+        client.getNamespacedCustomObject.mockResolvedValue({ spec: {} });
+        client.replaceNamespacedCustomObject.mockRejectedValue(status(409));
+
+        await run(entity);
+
+        expect(logger.error).not.toHaveBeenCalled();
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+
+      it('logs at error again after the entity uploaded in between', async () => {
+        client.getNamespacedCustomObject.mockRejectedValue(status(404));
+        client.createNamespacedCustomObject.mockRejectedValueOnce(status(500));
+        await run(entity);
+        client.createNamespacedCustomObject.mockResolvedValueOnce({});
+        await run(entity);
+        client.createNamespacedCustomObject.mockRejectedValueOnce(status(500));
+        await run(entity);
+
+        expect(logger.error).toHaveBeenCalledTimes(2);
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+    });
+
     it('tracks entities separately', async () => {
       client.getNamespacedCustomObject.mockRejectedValue(status(422));
       const other: Entity = {
