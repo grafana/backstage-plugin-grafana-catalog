@@ -752,11 +752,16 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           // It works now, so a later failure is a new one and is logged at error
           this.reportedFailures.delete(entityKey(entity));
           try {
+            // A snapshot, not the live object. The catalog goes on to mutate the
+            // entity after processing (it sets metadata.uid) and then persists
+            // the cache state, so a reference would store a copy that never
+            // equals the entity we see on the next cycle.
+            const snapshot = structuredClone(entity);
             await cache.set(
               CACHE_KEY,
               withIdentifiers
-                ? { entity, identifiers: this.identifiersCacheTag }
-                : entity,
+                ? { entity: snapshot, identifiers: this.identifiersCacheTag }
+                : snapshot,
             );
           } catch (err: any) {
             this.logger.warn(
