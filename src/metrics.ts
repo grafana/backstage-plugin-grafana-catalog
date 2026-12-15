@@ -19,7 +19,8 @@ export type SkipReason =
   | 'filtered'
   | 'unchanged'
   | 'disconnected'
-  | 'invalid_name';
+  | 'invalid_name'
+  | 'invalid_fields';
 
 /** Which ServiceModel write was performed for an entity. */
 export type SyncOperation = 'create' | 'update' | 'noop';
