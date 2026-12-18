@@ -1,4 +1,12 @@
 # Backstage override configuration for your local development environment
+# @backstage/create-app 0.9.5 changed the default database to embedded-postgres,
+# which refuses to start as root inside the test container. Keep the in-memory
+# SQLite database that the template used before.
+backend:
+  database:
+    client: better-sqlite3
+    connection: ':memory:'
+
 grafanaCloudCatalogInfo:
   enable: true
   # stack_slug: <YOUR STACK SLUG>
