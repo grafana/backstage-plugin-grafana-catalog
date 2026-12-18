@@ -58,7 +58,7 @@ const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3_600_000;
 // Upper bound on entities remembered as failing, so the map cannot grow without
 // limit as entities come and go. Past it the map is cleared, which at worst
-// logs one failure per entity at error again.
+// reports one failure per entity again as a first occurrence.
 const MAX_REPORTED_FAILURES = 10_000;
 
 const entityKey = (entity: Entity): string =>
@@ -217,8 +217,8 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
   private readonly identifiersCacheTag: string;
   // Entity names already reported as unusable, so each is only logged once
   private readonly warnedAboutNames = new Set<string>();
-  // The last failure logged at error for each entity, so the same failure for
-  // an entity that has not changed is logged at error only once, not on every
+  // The last failure reported for each entity, so the same failure for an
+  // entity that has not changed is logged at error only once, not on every
   // processing cycle. Kept in memory only, and dropped when the entity uploads.
   private readonly reportedFailures = new Map<
     string,
@@ -694,56 +694,13 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
           uploaded = await this.createOrUpdateModel(entity);
         } catch (err: any) {
           this.metrics.recordFailed(entity.kind, errorCode(err));
-          // The same failure for an entity that has not changed is a repeat.
-          // It is still counted above, but logged below error so that an error
-          // tracker sees it once rather than every processing cycle.
-          const failureKey = entityKey(entity);
-          const signature = `${errorCode(err) ?? ''}|${err?.message ?? ''}`;
-          const previous = this.reportedFailures.get(failureKey);
-          const repeated =
-            previous !== undefined &&
-            previous.signature === signature &&
-            _.isEqual(previous.entity, entity);
-          if (!repeated) {
-            if (
-              this.reportedFailures.size >= MAX_REPORTED_FAILURES &&
-              !this.reportedFailures.has(failureKey)
-            ) {
-              this.reportedFailures.clear();
-            }
-            this.reportedFailures.set(failureKey, {
-              entity: _.cloneDeep(entity),
-              signature,
-            });
-          }
-          const failure = {
-            error: {
-              name: err.name,
-              message: err.message,
-              // Left out of repeats, which add no new information
-              stack: repeated ? undefined : err.stack,
-              code: err.code,
-              ...(err instanceof Error ? {} : { details: err }),
-            },
-            entity: {
-              kind: entity.kind,
-              metadata: {
-                name: entity.metadata.name,
-                namespace: entity.metadata.namespace,
-              },
-            },
-          };
-          const message = `GrafanaServiceModelProcessor.postProcessEntity error: ${
-            err.message || 'Unknown error'
-          }`;
-          if (repeated) {
-            this.logger.warn(
-              `${message} (repeated, entity unchanged)`,
-              failure,
-            );
-          } else {
-            this.logger.error(message, failure);
-          }
+          this.reportFailure(
+            entity,
+            err,
+            `GrafanaServiceModelProcessor.postProcessEntity error: ${
+              err.message || 'Unknown error'
+            }`,
+          );
           // Eat the error, we don't want to stop the catalog from processing.
         }
 
@@ -777,6 +734,59 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
         return;
       }
     });
+  }
+
+  /**
+   * reportFailure logs a failure for an entity. The same failure for an entity
+   * that has not changed is a repeat: it is logged below error, so that an error
+   * tracker sees it once rather than on every processing cycle. It is still
+   * counted by the caller.
+   * @param entity - The entity the failure belongs to
+   * @param err - The error
+   * @param message - The log message
+   */
+  private reportFailure(entity: Entity, err: any, message: string): void {
+    const failureKey = entityKey(entity);
+    const signature = `${errorCode(err) ?? ''}|${err?.message ?? ''}`;
+    const previous = this.reportedFailures.get(failureKey);
+    const repeated =
+      previous !== undefined &&
+      previous.signature === signature &&
+      _.isEqual(previous.entity, entity);
+    if (!repeated) {
+      if (
+        this.reportedFailures.size >= MAX_REPORTED_FAILURES &&
+        !this.reportedFailures.has(failureKey)
+      ) {
+        this.reportedFailures.clear();
+      }
+      this.reportedFailures.set(failureKey, {
+        entity: _.cloneDeep(entity),
+        signature,
+      });
+    }
+    const failure = {
+      error: {
+        name: err?.name,
+        message: err?.message,
+        // Left out of repeats, which add no new information
+        stack: repeated ? undefined : err?.stack,
+        code: err?.code,
+        ...(err instanceof Error ? {} : { details: err }),
+      },
+      entity: {
+        kind: entity.kind,
+        metadata: {
+          name: entity.metadata.name,
+          namespace: entity.metadata.namespace,
+        },
+      },
+    };
+    if (repeated) {
+      this.logger.warn(`${message} (repeated, entity unchanged)`, failure);
+    } else {
+      this.logger.error(message, failure);
+    }
   }
 
   /**
@@ -920,23 +930,12 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
             .catch(err => {
               this.metrics.recordFailed(entity.kind, errorCode(err));
               if (err.code !== 409) {
-                this.logger.error(
-                  `GrafanaServiceModelProcessor.createOrUpdateModel error updating model`,
-                  {
-                    error: {
-                      name: err.name,
-                      message: err.message,
-                      stack: err.stack,
-                      code: err.code,
-                    },
-                    entity: {
-                      kind: entity.kind,
-                      metadata: {
-                        name: entity.metadata.name,
-                        namespace: entity.metadata.namespace,
-                      },
-                    },
-                  },
+                this.reportFailure(
+                  entity,
+                  err,
+                  `GrafanaServiceModelProcessor.createOrUpdateModel error updating model: ${
+                    err?.message || 'Unknown error'
+                  }`,
                 );
               }
               return false;
@@ -1131,13 +1130,12 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
         this.metrics.recordApiRequest('create', errorCode(e));
         this.trackRequestOutcome(e, createClient);
         this.metrics.recordFailed(entity.kind, errorCode(e));
-        this.logger.error(
+        this.reportFailure(
+          entity,
+          e,
           `GrafanaServiceModelProcessor.createModel error: ${
             e?.message || String(e) || 'Unknown error'
           }`,
-          {
-            error: { name: e?.name, code: e?.code, status: e?.status },
-          },
         );
         return false;
       });
