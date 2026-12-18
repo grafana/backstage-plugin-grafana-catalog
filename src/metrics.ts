@@ -14,12 +14,15 @@ import type {
  * - `disconnected`: Grafana was unreachable, so the entity was left for a later cycle
  * - `invalid_name`: the entity name is not a valid Kubernetes object name, so the
  *   ServiceModel API would reject it
+ * - `invalid_fields`: a label value or spec reference in the entity is one the
+ *   ServiceModel API would reject
  */
 export type SkipReason =
   | 'filtered'
   | 'unchanged'
   | 'disconnected'
-  | 'invalid_name';
+  | 'invalid_name'
+  | 'invalid_fields';
 
 /** Which ServiceModel write was performed for an entity. */
 export type SyncOperation = 'create' | 'update' | 'noop';

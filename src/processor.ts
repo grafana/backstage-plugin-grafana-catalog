@@ -47,6 +47,7 @@ import {
   type ApiOperation,
 } from './metrics';
 import { sleep, withRateLimitRetry } from './retry';
+import { validateServiceModel } from './validate';
 import { isConnectionError, isServerResponse } from './connectionErrors';
 
 const API_GROUP = 'servicemodel.ext.grafana.com';
@@ -217,6 +218,9 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
   private readonly identifiersCacheTag: string;
   // Entity names already reported as unusable, so each is only logged once
   private readonly warnedAboutNames = new Set<string>();
+  // Entity key to the problems last warned about, so an entity is warned about
+  // once per distinct set of problems rather than on every catalog cycle.
+  private readonly warnedAboutFields = new Map<string, string>();
   // The last failure logged at error for each entity, so the same failure for
   // an entity that has not changed is logged at error only once, not on every
   // processing cycle. Kept in memory only, and dropped when the entity uploads.
@@ -794,6 +798,25 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
       return false;
     }
 
+    // Likewise for values the API is known to reject, such as a label value with
+    // a space or a spec.system of '1e2'. Skipped here, with one warning, rather
+    // than sent to fail with a 422 on every catalog cycle.
+    const problems = validateServiceModel(
+      entityToServiceModel(
+        entity,
+        this.k8sNamespace,
+        this.serviceModelVersion,
+        this.additionalIdentifiers,
+      ),
+    );
+    if (problems.length > 0) {
+      this.warnOnceAboutFields(entity, problems);
+      this.metrics.recordSkipped(entity.kind, 'invalid_fields');
+      return false;
+    }
+    // Valid now, so if it breaks again later that is a new problem to report
+    this.warnedAboutFields.delete(entityKey(entity));
+
     // The slot is held until the whole upload settles, so no more than
     // the configured number of uploads are ever in flight. The duration is
     // measured inside the slot, so it does not include time spent queueing.
@@ -866,6 +889,33 @@ export class GrafanaServiceModelProcessor implements CatalogProcessor {
 
     this.logger.warn(
       `GrafanaServiceModelProcessor: Skipping ${entity.kind} '${entity.metadata.name}': the name is not a valid Kubernetes object name, so the ServiceModel API would reject it. Names may only contain lowercase letters, digits, '-' and '.', and must start and end with a letter or digit. Backstage permits uppercase letters and underscores in entity names, Kubernetes does not.`,
+    );
+  }
+
+  /**
+   * warnOnceAboutFields reports an entity skipped because the ServiceModel API
+   * would reject some of its values. Logged once per distinct set of problems,
+   * so a fix to the entity, or a new problem, is reported again but an
+   * unchanged entity is not reported every cycle.
+   * @param entity - The entity being skipped
+   * @param problems - What validateServiceModel found
+   */
+  private warnOnceAboutFields(entity: Entity, problems: string[]): void {
+    const key = entityKey(entity);
+    const signature = problems.join('\n');
+    if (this.warnedAboutFields.get(key) === signature) {
+      return;
+    }
+    if (
+      this.warnedAboutFields.size >= MAX_REPORTED_FAILURES &&
+      !this.warnedAboutFields.has(key)
+    ) {
+      this.warnedAboutFields.clear();
+    }
+    this.warnedAboutFields.set(key, signature);
+
+    this.logger.warn(
+      `GrafanaServiceModelProcessor: Skipping ${entity.kind} '${entity.metadata.name}': the ServiceModel API would reject it. ${problems.join('; ')}`,
     );
   }
 
