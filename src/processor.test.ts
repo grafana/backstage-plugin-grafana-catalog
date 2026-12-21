@@ -3041,6 +3041,69 @@ describe('metrics', () => {
       expect(meter.of('grafana_servicemodel.api.requests')).toHaveLength(0);
     });
 
+    it('skips an entity whose values the API would reject, without a request, and counts it', async () => {
+      const processor = await newProcessor();
+      const create = jest.fn();
+      const get = jest.fn();
+      installClient(processor, { create, get });
+
+      const bad = {
+        ...component,
+        metadata: { name: 'bad-system' },
+        spec: { ...component.spec, system: '1e2' },
+      };
+      await process(processor, bad);
+
+      expect(create).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+      expect(
+        meter.of('grafana_servicemodel.entities.skipped')[0].attributes,
+      ).toEqual({ kind: 'Component', reason: 'invalid_fields' });
+    });
+
+    it('warns once about an entity the API would reject, not on every cycle', async () => {
+      const processor = await newProcessor();
+      installClient(processor, {});
+      const bad = {
+        ...component,
+        metadata: { name: 'bad-system' },
+        spec: { ...component.spec, system: '1e2' },
+      };
+
+      await process(processor, bad);
+      await process(processor, bad);
+
+      const warnings = (logger.warn as jest.Mock).mock.calls.filter(([m]) =>
+        String(m).includes("Skipping Component 'bad-system'"),
+      );
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0][0]).toContain("spec.system '1e2'");
+    });
+
+    it('warns again when an entity is fixed and then breaks the same way', async () => {
+      const processor = await newProcessor();
+      installClient(processor, {});
+      const bad = {
+        ...component,
+        metadata: { name: 'flaps' },
+        spec: { ...component.spec, system: '1e2' },
+      };
+      const good = {
+        ...component,
+        metadata: { name: 'flaps' },
+        spec: { ...component.spec, system: 'payments' },
+      };
+
+      await process(processor, bad);
+      await process(processor, good);
+      await process(processor, bad);
+
+      const warnings = (logger.warn as jest.Mock).mock.calls.filter(([m]) =>
+        String(m).includes("Skipping Component 'flaps'"),
+      );
+      expect(warnings).toHaveLength(2);
+    });
+
     it('labels a request cut off by the request timeout as timeout', async () => {
       const processor = await newProcessor();
       const timedOut = Object.assign(new Error('The operation was aborted.'), {
