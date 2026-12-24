@@ -84,7 +84,7 @@
     "undici": "^6.0.0",
     "koa": "3.3.1",
     "tar-fs": "^3.1.1",
-    "@babel/runtime": "7.26.10",
+    "@babel/runtime": "7.29.20",
     "@octokit/request": "9.2.1",
     "@octokit/request-error": "5.1.1",
     "@octokit/plugin-paginate-rest": "11.4.1",
